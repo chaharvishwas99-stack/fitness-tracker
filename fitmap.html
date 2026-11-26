@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Three.js 3D Fitness Tracker</title>
+  <style>
+    body { margin: 0; overflow: hidden; font-family: sans-serif; background: #0f172a; }
+    #hud {
+      position: absolute; top: 15px; left: 15px; z-index: 10;
+      padding: 14px 18px; border-radius: 12px;
+      box-shadow: 0 4px 15px rgba(0,0,0,0.4);
+      transition: background 0.4s, color 0.4s;
+    }
+    .hud-day { background: rgba(255, 255, 255, 0.92); color: #0f172a; }
+    .hud-night { background: rgba(15, 23, 42, 0.9); color: #f8fafc; }
+    .stats { font-size: 13px; margin: 6px 0; opacity: 0.95; }
+    button {
+      background: #3b82f6; color: white; border: none; padding: 8px 12px;
+      border-radius: 6px; cursor: pointer; font-weight: bold; font-size: 12px;
+      margin-top: 6px;
+    }
+    button:hover { background: #2563eb; }
+  </style>
+</head>
+<body>
+  <div id="hud" class="hud-day">
+    <div style="font-weight: bold; font-size: 15px;">Three.js 3D Fitness Tracker</div>
+    <div id="status" class="stats">Acquiring GPS Signal...</div>
+    <div id="speedDisplay" class="stats">Speed: 0.0 km/h | State: Idle</div>
+    <div id="timeDisplay" class="stats">Theme: Day</div>
+    <button id="themeBtn">🌓 Switch Day/Night</button>
+  </div>
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/loaders/GLTFLoader.js"></script>
+
+  <script>
+    // 1. Scene, Camera, Renderer
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0xbfdbfe);
+
+    const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 1000);
+    
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.shadowMap.enabled = true;
+    document.body.appendChild(renderer.domElement);
+
+    // 2. Lighting
+    const ambientLight = new THREE.AmbientLight(0xffffff, 0.7);
+    scene.add(ambientLight);
+
+    const dirLight = new THREE.DirectionalLight(0xffffff, 0.8);
+    dirLight.position.set(20, 40, 20);
+    dirLight.castShadow = true;
+    scene.add(dirLight);
+
+    // 3. Environment Ground
+    const groundGeo = new THREE.PlaneGeometry(500, 500);
+    const groundMat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.8 });
+    const ground = new THREE.Mesh(groundGeo, groundMat);
+    ground.rotation.x = -Math.PI / 2;
+    ground.receiveShadow = true;
+    scene.add(ground);
+
+    const gridHelper = new THREE.GridHelper(500, 50, 0x64748b, 0x475569);
+    gridHelper.position.y = 0.01;
+    scene.add(gridHelper);
+
+    // 4. Runner Group & Fallback Placeholder Shape
+    let runnerGroup = new THREE.Group();
+    scene.add(runnerGroup);
+
+    // Fallback visible character (a blue capsule so you instantly see something)
+    const fallbackGeo = new THREE.CapsuleGeometry(0.5, 1.5, 4, 8);
+    const fallbackMat = new THREE.MeshStandardMaterial({ color: 0x3b82f6 });
+    const fallbackAvatar = new THREE.Mesh(fallbackGeo, fallbackMat);
+    fallbackAvatar.position.y = 1;
+    fallbackAvatar.castShadow = true;
+    runnerGroup.add(fallbackAvatar);
+
+    // Try loading the GLTF Model
+    let mixer = null;
+    let animations = {};
+    let activeAction = null;
+
+    const loader = new THREE.GLTFLoader();
+    loader.load(
+      'https://raw.githubusercontent.com/mrdoob/three.js/dev/examples/models/gltf/Soldier.glb',
+      (gltf) => {
+        // Remove fallback shape once real model loads successfully
+        runnerGroup.remove(fallbackAvatar);
+
+        const model = gltf.scene;
+        model.scale.set(1.2, 1.2, 1.2);
+        model.traverse(child => { if (child.isMesh) child.castShadow = true; });
+        runnerGroup.add(model);
+
+        mixer = new THREE.AnimationMixer(model);
+        gltf.animations.forEach((clip, index) => {
+          animations[index] = mixer.clipAction(clip);
+        });
+
+        if (animations[0]) {
+          activeAction = animations[0];
+          activeAction.play();
+        }
+        document.getElementById('status').innerText = 'Model Loaded & GPS Active!';
+      },
+      undefined,
+      (error) => {
+        document.getElementById('status').innerText = 'Using Fallback Avatar (CORS restricted)';
+      }
+    );
+
+    // 5. GPS & Movement Logic
+    let originLat = null;
+    let originLng = null;
+    let lastTimestamp = null;
+    let lastX = 0;
+    let lastZ = 0;
+
+    function latLonToWorld(lat, lng) {
+      if (!originLat || !originLng) {
+        originLat = lat;
+        originLng = lng;
+      }
+      const metersPerLat = 111320;
+      const metersPerLng = 111320 * Math.cos(originLat * (Math.PI / 180));
+      return {
+        x: (lng - originLng) * metersPerLng,
+        z: (lat - originLat) * metersPerLat
+      };
+    }
+
+    if (navigator.geolocation) {
+      navigator.geolocation.watchPosition(
+        (pos) => {
+          const lat = pos.coords.latitude;
+          const lng = pos.coords.longitude;
+          const now = Date.now();
+
+          const worldPos = latLonToWorld(lat, lng);
+          let speedMps = pos.coords.speed || 0;
+
+          // Update animation state if model loaded
+          let stateLabel = 'Walking';
+          if (speedMps >= 2.2) stateLabel = 'Running';
+          else if (speedMps < 0.4) stateLabel = 'Idle';
+
+          document.getElementById('speedDisplay').innerText = `Speed: ${(speedMps * 3.6).toFixed(1)} km/h | State: ${stateLabel}`;
+
+          // Move character & camera
+          runnerGroup.position.set(worldPos.x, 0, worldPos.z);
+          camera.position.set(worldPos.x, worldPos.y + 6, worldPos.z + 10);
+          camera.lookAt(worldPos.x, worldPos.y + 1, worldPos.z);
+        },
+        (err) => { document.getElementById('status').innerText = 'GPS Error: ' + err.message; },
+        { enableHighAccuracy: true }
+      );
+    }
+
+    // Theme Toggle Button
+    let isNight = false;
+    document.getElementById('themeBtn').addEventListener('click', () => {
+      isNight = !isNight;
+      const hud = document.getElementById('hud');
+      if (isNight) {
+        scene.background.set(0x020617);
+        groundMat.color.set(0x0f172a);
+        ambientLight.color.set(0x3b82f6);
+        hud.className = 'hud-night';
+        document.getElementById('timeDisplay').innerText = 'Theme: Night';
+      } else {
+        scene.background.set(0xbfdbfe);
+        groundMat.color.set(0x334155);
+        ambientLight.color.set(0xffffff);
+        hud.className = 'hud-day';
+        document.getElementById('timeDisplay').innerText = 'Theme: Day';
+      }
+    });
+
+    // Animation Loop
+    const clock = new THREE.Clock();
+    function animate() {
+      requestAnimationFrame(animate);
+      if (mixer) mixer.update(clock.getDelta());
+      renderer.render(scene, camera);
+    }
+    animate();
+
+    window.addEventListener('resize', () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+  </script>
+</body>
+</html>
